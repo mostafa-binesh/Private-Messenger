@@ -1,0 +1,13 @@
+services:
+  app:
+    build:
+      context: .
+    container_name: private_messanger
+    ports:
+      - "8080:80"
+    volumes:
+      - messenger_data:/var/www/html/livedesk_data
+    restart: unless-stopped
+
+volumes:
+  messenger_data:

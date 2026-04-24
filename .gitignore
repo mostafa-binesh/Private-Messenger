@@ -1,0 +1,10 @@
+/Private_Messanger.zip
+/livedesk_data/online.json
+/livedesk_data/pins.json
+/livedesk_data/rate.json
+/livedesk_data/sessions.json
+/livedesk_data/users.json
+/livedesk_data/messages/*
+!/livedesk_data/messages/.gitkeep
+/livedesk_data/uploads/*
+!/livedesk_data/uploads/.gitkeep

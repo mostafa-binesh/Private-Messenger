@@ -1,0 +1,10 @@
+.git
+.gitignore
+README.md
+Private_Messanger.zip
+livedesk_data
+node_modules
+npm-debug.log
+yarn.lock
+.DS_Store
+Thumbs.db
