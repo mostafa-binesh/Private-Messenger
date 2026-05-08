@@ -12,6 +12,7 @@ define('SESSIONS_FILE', DATA_DIR . '/sessions.json');
 define('RATE_FILE',     DATA_DIR . '/rate.json');
 define('PINS_FILE',     DATA_DIR . '/pins.json');
 define('ONLINE_FILE',   DATA_DIR . '/online.json');
+define('SIGNALS_FILE',  DATA_DIR . '/signals.json');
 define('COOKIE_SID',    'ld_sid');
 define('COOKIE_TTL',    86400 * 30);
 define('MAX_FILE_MB',   20);
@@ -22,7 +23,7 @@ define('ONLINE_TTL',    15); // seconds until considered offline
 
 foreach ([DATA_DIR, MSGS_DIR, UPLOADS_DIR] as $d)
     if (!is_dir($d)) mkdir($d, 0755, true);
-foreach ([USERS_FILE, SESSIONS_FILE, RATE_FILE, PINS_FILE, ONLINE_FILE] as $f)
+foreach ([USERS_FILE, SESSIONS_FILE, RATE_FILE, PINS_FILE, ONLINE_FILE, SIGNALS_FILE] as $f)
     if (!file_exists($f)) file_put_contents($f, '{}');
 
 // ── Helpers ────────────────────────────────────────────────────
@@ -133,5 +134,16 @@ function can_use_once_upload(array $files): bool {
     $mime = (string)($files['type'][$index] ?? '');
 
     return is_once_media_mime($mime);
+}
+
+function msg_preview(array $message): array {
+    return [
+        'id' => $message['id'] ?? '',
+        'from' => $message['from'] ?? '',
+        'text' => $message['text'] ?? '',
+        'type' => $message['type'] ?? 'text',
+        'origname' => $message['origname'] ?? '',
+        'voice' => !empty($message['voice']),
+    ];
 }
 

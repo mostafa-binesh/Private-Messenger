@@ -90,6 +90,10 @@ function handle_request(string $action, ?array $me, string $ip): void {
         'online_ping',
         'online_status',
         'view_once',
+        'delete_message',
+        'forward',
+        'talk_signal',
+        'talk_signals',
     ];
     if (in_array($action, $authReq, true) && !$me) {
         json_out(['ok' => false, 'error' => 'Not authenticated.'], 401);
@@ -191,6 +195,10 @@ function handle_request(string $action, ?array $me, string $ip): void {
         ping_online($me['username']);
         $other = strtolower(trim($_GET['with'] ?? ''));
         $since = (int)($_GET['since'] ?? 0);
+        $before = (int)($_GET['before'] ?? 0);
+        $beforeId = trim((string)($_GET['before_id'] ?? ''));
+        $limit = min(200, max(1, (int)($_GET['limit'] ?? 80)));
+        $ids = array_values(array_filter(array_map('trim', explode(',', (string)($_GET['ids'] ?? '')))));
         $myname = $me['username'];
         if ($other === '') {
             json_out(['ok' => false, 'error' => 'Missing user.']);
@@ -222,13 +230,49 @@ function handle_request(string $action, ?array $me, string $ip): void {
             save_msgs($key, $messages);
         }
 
-        $out = [];
+        $visible = [];
         foreach ($messages as $message) {
-            if (($message['time'] ?? 0) > $since) {
-                $out[] = $message;
+            if (in_array($myname, $message['deleted_by'] ?? [], true)) {
+                continue;
+            }
+            $visible[] = $message;
+        }
+
+        if ($ids) {
+            $wanted = array_flip($ids);
+            $out = array_values(array_filter($visible, fn($message) => isset($wanted[(string)($message['id'] ?? '')])));
+            json_out(['ok' => true, 'messages' => $out, 'server_time' => time(), 'has_more' => false]);
+        }
+
+        if ($beforeId !== '') {
+            $filtered = [];
+            foreach ($visible as $message) {
+                if ((string)($message['id'] ?? '') === $beforeId) {
+                    break;
+                }
+                $filtered[] = $message;
+            }
+        } else {
+            $filtered = [];
+            foreach ($visible as $message) {
+                $msgTime = (int)($message['time'] ?? 0);
+                if ($before > 0) {
+                    if ($msgTime < $before) {
+                        $filtered[] = $message;
+                    }
+                } elseif ($msgTime > $since) {
+                    $filtered[] = $message;
+                }
             }
         }
-        json_out(['ok' => true, 'messages' => $out, 'server_time' => time()]);
+
+        $hasMore = false;
+        if ($beforeId !== '' || $before > 0 || $since <= 0) {
+            $hasMore = count($filtered) > $limit;
+            $filtered = array_slice($filtered, -$limit);
+        }
+
+        json_out(['ok' => true, 'messages' => $filtered, 'server_time' => time(), 'has_more' => $hasMore]);
     }
 
     if ($action === 'send') {
@@ -244,6 +288,15 @@ function handle_request(string $action, ?array $me, string $ip): void {
         }
         $key = $to === '__saved__' ? saved_key($myname) : conv_key($myname, $to);
         $message = ['id' => uniqid('m', true), 'from' => $myname, 'to' => $to, 'text' => $text, 'time' => time(), 'reactions' => []];
+        $replyId = trim($_POST['reply_to'] ?? '');
+        if ($replyId !== '') {
+            foreach (load_msgs($key) as $old) {
+                if (($old['id'] ?? '') === $replyId && empty($old['deleted'])) {
+                    $message['reply'] = msg_preview($old);
+                    break;
+                }
+            }
+        }
         push_msg($key, $message);
         json_out(['ok' => true, 'message' => $message]);
     }
@@ -261,6 +314,7 @@ function handle_request(string $action, ?array $me, string $ip): void {
 
         $files = $_FILES['files'];
         $once = !empty($_POST['once']) && can_use_once_upload($files) && $to !== '__saved__';
+        $voice = !empty($_POST['voice']);
         $maxBytes = MAX_FILE_MB * 1024 * 1024;
         $key = $to === '__saved__' ? saved_key($myname) : conv_key($myname, $to);
         $out = [];
@@ -287,12 +341,127 @@ function handle_request(string $action, ?array $me, string $ip): void {
                     'time' => time(),
                     'reactions' => [],
                     'once' => $once,
+                    'voice' => $voice && str_starts_with($mime, 'audio/'),
                 ];
                 push_msg($key, $message);
                 $out[] = $message;
             }
         }
         json_out(['ok' => true, 'messages' => $out]);
+    }
+
+    if ($action === 'delete_message') {
+        $to = strtolower(trim($_POST['to'] ?? ''));
+        $mid = $_POST['mid'] ?? '';
+        $myname = $me['username'];
+        $key = $to === '__saved__' ? saved_key($myname) : conv_key($myname, $to);
+        $messages = load_msgs($key);
+        $changed = false;
+
+        foreach ($messages as &$message) {
+            if (($message['id'] ?? '') !== $mid) {
+                continue;
+            }
+            if (($message['from'] ?? '') === $myname || $to === '__saved__') {
+                if (($message['type'] ?? '') === 'file' && !empty($message['filename'])) {
+                    @unlink(UPLOADS_DIR . '/' . basename((string)$message['filename']));
+                }
+                $message['deleted'] = time();
+                $message['text'] = '';
+                $message['filename'] = null;
+                $message['origname'] = '';
+                $message['reactions'] = [];
+            } else {
+                $message['deleted_by'] = array_values(array_unique(array_merge($message['deleted_by'] ?? [], [$myname])));
+            }
+            $changed = true;
+            break;
+        }
+        unset($message);
+
+        if ($changed) {
+            save_msgs($key, $messages);
+        }
+        json_out(['ok' => $changed]);
+    }
+
+    if ($action === 'forward') {
+        $fromChat = strtolower(trim($_POST['from_chat'] ?? ''));
+        $to = strtolower(trim($_POST['to'] ?? ''));
+        $mid = $_POST['mid'] ?? '';
+        $myname = $me['username'];
+        $users = jload(USERS_FILE);
+        if ($to !== '__saved__' && !isset($users[$to])) {
+            json_out(['ok' => false, 'error' => 'Unknown recipient.']);
+        }
+        $sourceKey = $fromChat === '__saved__' ? saved_key($myname) : conv_key($myname, $fromChat);
+        $source = null;
+        foreach (load_msgs($sourceKey) as $message) {
+            if (($message['id'] ?? '') === $mid && empty($message['deleted'])) {
+                $source = $message;
+                break;
+            }
+        }
+        if (!$source) {
+            json_out(['ok' => false, 'error' => 'Message unavailable.']);
+        }
+        $key = $to === '__saved__' ? saved_key($myname) : conv_key($myname, $to);
+        $message = [
+            'id' => uniqid('m', true),
+            'from' => $myname,
+            'to' => $to,
+            'text' => $source['text'] ?? ($source['origname'] ?? ''),
+            'time' => time(),
+            'reactions' => [],
+            'forwarded' => true,
+            'forwarded_from' => $source['from'] ?? '',
+        ];
+        if (($source['type'] ?? '') === 'file' && !empty($source['filename'])) {
+            $src = UPLOADS_DIR . '/' . basename((string)$source['filename']);
+            $ext = pathinfo((string)$source['filename'], PATHINFO_EXTENSION);
+            $stored = bin2hex(random_bytes(10)) . ($ext ? '.' . $ext : '');
+            if (is_file($src) && copy($src, UPLOADS_DIR . '/' . $stored)) {
+                $message += [
+                    'type' => 'file',
+                    'origname' => $source['origname'] ?? 'file',
+                    'filename' => $stored,
+                    'mime' => $source['mime'] ?? 'application/octet-stream',
+                    'size' => $source['size'] ?? filesize(UPLOADS_DIR . '/' . $stored),
+                    'voice' => !empty($source['voice']),
+                ];
+            }
+        }
+        push_msg($key, $message);
+        json_out(['ok' => true, 'message' => $message]);
+    }
+
+    if ($action === 'talk_signal') {
+        $to = strtolower(trim($_POST['to'] ?? ''));
+        $type = trim($_POST['type'] ?? '');
+        $payload = $_POST['payload'] ?? '{}';
+        $users = jload(USERS_FILE);
+        if (!isset($users[$to]) || $to === $me['username']) {
+            json_out(['ok' => false, 'error' => 'Unknown recipient.']);
+        }
+        $signals = jload(SIGNALS_FILE);
+        $signals[] = [
+            'id' => uniqid('s', true),
+            'from' => $me['username'],
+            'to' => $to,
+            'type' => $type,
+            'payload' => json_decode($payload, true) ?: [],
+            'time' => time(),
+        ];
+        $signals = array_values(array_filter($signals, fn($s) => (time() - ($s['time'] ?? 0)) < 120));
+        jsave(SIGNALS_FILE, $signals);
+        json_out(['ok' => true]);
+    }
+
+    if ($action === 'talk_signals') {
+        $since = (int)($_GET['since'] ?? 0);
+        $signals = jload(SIGNALS_FILE);
+        $out = array_values(array_filter($signals, fn($s) => ($s['to'] ?? '') === $me['username'] && ($s['time'] ?? 0) >= $since));
+        json_out(['ok' => true, 'signals' => $out, 'server_time' => time()]);
     }
 
     if ($action === 'view_once') {

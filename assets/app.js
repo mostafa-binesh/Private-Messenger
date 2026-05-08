@@ -1,5 +1,6 @@
 const POLL_MS = 2500;
 const PING_MS = 10000;
+const MESSAGE_PAGE_SIZE = 80;
 const BOOT = window.LD_BOOT || {};
 const SELF = BOOT.self || location.pathname;
 const EMOJIS = ["👍","❤️","😂","😮","😢","🙏","🔥","🎉","😍","💯","✅","⭐","🤔","👀","💀","😭","🥹","😅","🤣","😡","🥰","💪","👏","🫡","🤯","😱","🤩","🫶","💔","🎯","🚀","💡","🤝","👋","😴","🙄","😒","🫠","💦","🫣"];
@@ -7,6 +8,11 @@ const EMOJIS = ["👍","❤️","😂","😮","😢","🙏","🔥","🎉","😍"
 let ME = BOOT.me || null;
 let chatWith = null;
 let chatLastT = 0;
+let chatFirstT = 0;
+let chatFirstId = "";
+let chatHasMore = false;
+let isLoadingOlder = false;
+let chatMessages = new Map();
 let clientServerOffset = 0;
 let fileQueue = [];
 let isSending = false;
@@ -17,6 +23,14 @@ let settings = { localTime: false };
 let onlineSet = new Set();
 let usersCache = {};
 let uiUsername = null;
+let replyTo = null;
+let mediaRecorder = null;
+let voiceChunks = [];
+let voiceStartedAt = 0;
+let talk = { pc: null, stream: null, peer: null, incoming: null, since: 0, timer: null };
+let seenSignals = new Set();
+let notifiedMsgIds = new Set();
+let contactsLoadedOnce = false;
 
 const $ = id => document.getElementById(id);
 
@@ -26,6 +40,7 @@ const esc = s => String(s ?? "")
   .replace(/>/g, "&gt;")
   .replace(/"/g, "&quot;")
   .replace(/'/g, "&#039;");
+const jsq = v => esc(JSON.stringify(String(v ?? "")));
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const ini = s => (s || "?").charAt(0).toUpperCase();
@@ -48,8 +63,48 @@ function ficon(mime) {
   return "📎";
 }
 
+function msgLabel(m) {
+  if (!m) return "";
+  if (m.deleted) return "Message deleted";
+  if (m.voice) return "Voice note";
+  if (m.type === "file") return m.origname || "File";
+  return m.text || "";
+}
+
+function playBib() {
+  const sound = $("bib-sound");
+  if (!sound) return;
+  sound.currentTime = 0;
+  sound.play().catch(() => {});
+}
+
+function notifyIncoming(messages, initial = false) {
+  if (initial || !ME) return;
+  const hasNewIncoming = messages.some(m => {
+    if (!m?.id || notifiedMsgIds.has(m.id)) return false;
+    notifiedMsgIds.add(m.id);
+    return (m.to === ME.username || chatWith === "__saved__") && m.from !== ME.username;
+  });
+  if (hasNewIncoming) playBib();
+}
+
 function isRTL(text) {
   return /[\u0591-\u07FF\uFB1D-\uFDFD\uFE70-\uFEFC]/.test(text || "");
+}
+
+function firstLetterIsArabic(text) {
+  const match = String(text || "").match(/\S/u);
+  return !!match && /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFC]/u.test(match[0]);
+}
+
+function syncComposerDir() {
+  const el = $("msginput");
+  if (!el) return;
+  if (!el.value.trim()) {
+    el.dir = "auto";
+    return;
+  }
+  el.dir = firstLetterIsArabic(el.value) ? "rtl" : "ltr";
 }
 
 function serverNow() {
@@ -242,6 +297,7 @@ function enterApp() {
   loadContacts();
   startPolling();
   startPing();
+  if (!talk.timer) talk.timer = setInterval(pollTalkSignals, 1500);
 }
 
 function setConn(v) {
@@ -392,6 +448,14 @@ async function loadContacts() {
     d.contacts.forEach(c => {
       if (c.username !== "__saved__") usersCache[c.username] = { display: c.display, photo: c.photo || "", bio: "" };
     });
+    notifyIncoming(
+      d.contacts
+        .map(c => c.last_msg)
+        .filter(Boolean)
+        .filter(m => !chatWith || m.from !== chatWith),
+      !contactsLoadedOnce
+    );
+    contactsLoadedOnce = true;
     renderContacts(d.contacts);
     refreshOnline();
   } catch (_) {
@@ -420,7 +484,9 @@ function renderContacts(contacts) {
 }
 
 function contactPreview(message) {
+  if (message.deleted) return "Message deleted";
   if (message.type === "file") {
+    if (message.voice) return "Voice note";
     if (message.once) {
       return message.viewed ? "🔒 Hidden media removed" : "🔒 Hidden media";
     }
@@ -433,13 +499,19 @@ function openChat(username, display, photo) {
   if (chatWith === username) return;
   chatWith = username;
   chatLastT = 0;
+  chatFirstT = 0;
+  chatFirstId = "";
+  chatHasMore = false;
+  chatMessages = new Map();
   lastDay = "";
   isFetching = false;
+  isLoadingOlder = false;
   $("es").style.display = "none";
   $("ch").classList.add("on");
   $("msgs").style.display = "flex";
   $("msgs").style.flexDirection = "column";
   $("ibar").classList.add("on");
+  $("call-btn").style.display = username === "__saved__" ? "none" : "grid";
   if (username === "__saved__") {
     $("ch-av").className = "av av34 av-saved";
     $("ch-av").innerHTML = "🔖";
@@ -451,6 +523,7 @@ function openChat(username, display, photo) {
   $("ch-sub").textContent = username === "__saved__" ? "Your private notes" : (onlineSet.has(username) ? "online" : `@${username}`);
   $("msgs").innerHTML = "";
   syncOnceToggle();
+  clearReply();
   document.querySelectorAll(".ci").forEach(el => el.classList.toggle("on", el.dataset.user === username));
   loadPinBar();
   fetchMessages(true);
@@ -462,9 +535,11 @@ function closeChat() {
   $("msgs").style.display = "none";
   $("ibar").classList.remove("on");
   $("pinbar").classList.remove("on");
+  $("call-btn").style.display = "none";
   $("es").style.display = "";
   document.querySelectorAll(".ci").forEach(el => el.classList.remove("on"));
   syncOnceToggle();
+  clearReply();
   openSb();
 }
 
@@ -472,22 +547,30 @@ async function fetchMessages(initial = false) {
   if (!chatWith || isFetching) return;
   isFetching = true;
   try {
-    const d = await apiJson(`${SELF}?action=messages&with=${encodeURIComponent(chatWith)}&since=${chatLastT}`);
+    const params = new URLSearchParams({
+      action: "messages",
+      with: chatWith,
+      since: String(initial ? 0 : chatLastT),
+    });
+    if (initial) params.set("limit", String(MESSAGE_PAGE_SIZE));
+    const d = await apiJson(`${SELF}?${params.toString()}`);
     if (!d.ok) {
       isFetching = false;
       return;
     }
     if (d.server_time) clientServerOffset = d.server_time - Math.floor(Date.now() / 1000);
     setConn(true);
+    if (initial) chatHasMore = !!d.has_more;
     if (d.messages.length) {
+      notifyIncoming(d.messages, initial);
       const msgsEl = $("msgs");
       const wasBot = isAtBot(msgsEl);
-      appendMsgs(d.messages);
+      mergeMessages(d.messages);
+      renderMessageList();
       if (initial || wasBot) scrollBot(msgsEl);
-      d.messages.forEach(m => {
-        chatLastT = Math.max(chatLastT, m.time);
-      });
       loadContacts();
+    } else if (initial) {
+      renderMessageList();
     }
     refreshTicks();
   } catch (_) {
@@ -496,14 +579,54 @@ async function fetchMessages(initial = false) {
   isFetching = false;
 }
 
+async function loadOlderMessages() {
+  if (!chatWith || isLoadingOlder || !chatHasMore || !chatFirstT) return;
+  isLoadingOlder = true;
+  try {
+    const msgsEl = $("msgs");
+    const oldHeight = msgsEl.scrollHeight;
+    const params = new URLSearchParams({
+      action: "messages",
+      with: chatWith,
+      before: String(chatFirstT),
+      before_id: chatFirstId,
+      limit: String(MESSAGE_PAGE_SIZE),
+    });
+    const d = await apiJson(`${SELF}?${params.toString()}`);
+    if (!d.ok) {
+      isLoadingOlder = false;
+      return;
+    }
+    if (d.server_time) clientServerOffset = d.server_time - Math.floor(Date.now() / 1000);
+    chatHasMore = !!d.has_more;
+    if (d.messages.length) {
+      mergeMessages(d.messages);
+      isLoadingOlder = false;
+      renderMessageList();
+      msgsEl.scrollTop = msgsEl.scrollHeight - oldHeight;
+    }
+  } catch (_) {
+    setConn(false);
+  }
+  isLoadingOlder = false;
+}
+
 async function refreshTicks() {
   if (!chatWith || chatWith === "__saved__") return;
+  const ids = Array.from(document.querySelectorAll(".mrow[data-mid]")).map(row => row.dataset.mid).filter(Boolean);
+  if (!ids.length) return;
   try {
-    const d = await apiJson(`${SELF}?action=messages&with=${encodeURIComponent(chatWith)}&since=0`);
+    const params = new URLSearchParams({ action: "messages", with: chatWith, ids: ids.join(",") });
+    const d = await apiJson(`${SELF}?${params.toString()}`);
     if (!d.ok) return;
     d.messages.forEach(m => {
+      if (m?.id) chatMessages.set(m.id, m);
       const row = document.querySelector(`.mrow[data-mid="${CSS.escape(m.id)}"]`);
       if (!row) return;
+      if (m.deleted && !row.classList.contains("deleted")) {
+        row.replaceWith(buildRow(m));
+        return;
+      }
       const tick = row.querySelector(".tick");
       if (tick) {
         if (m.read) {
@@ -527,9 +650,38 @@ async function refreshTicks() {
   } catch (_) {}
 }
 
-function appendMsgs(msgs) {
-  const el = $("msgs");
+function mergeMessages(msgs) {
   msgs.forEach(m => {
+    if (!m?.id) return;
+    chatMessages.set(m.id, m);
+    const t = Number(m.time || 0);
+    if (t > 0) {
+      chatLastT = Math.max(chatLastT, t);
+      chatFirstT = chatFirstT ? Math.min(chatFirstT, t) : t;
+    }
+  });
+  const oldest = sortedChatMessages()[0];
+  chatFirstId = oldest?.id || "";
+  chatFirstT = Number(oldest?.time || chatFirstT || 0);
+}
+
+function sortedChatMessages() {
+  return Array.from(chatMessages.values()).sort((a, b) => (a.time || 0) - (b.time || 0));
+}
+
+function renderMessageList() {
+  const el = $("msgs");
+  el.innerHTML = "";
+  lastDay = "";
+  if (chatHasMore) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "load-more";
+    btn.textContent = isLoadingOlder ? "Loading..." : "Load earlier messages";
+    btn.onclick = loadOlderMessages;
+    el.appendChild(btn);
+  }
+  sortedChatMessages().forEach(m => {
     const day = fmtDay(m.time);
     if (day !== lastDay) {
       lastDay = day;
@@ -543,10 +695,15 @@ function appendMsgs(msgs) {
   });
 }
 
+function appendMsgs(msgs) {
+  mergeMessages(msgs);
+  renderMessageList();
+}
+
 function buildRow(m) {
   const isMe = m.from === ME.username;
   const row = document.createElement("div");
-  row.className = `mrow ${isMe ? "me" : "ot"}`;
+  row.className = `mrow ${isMe ? "me" : "ot"}${m.deleted ? " deleted" : ""}`;
   row.dataset.mid = m.id;
 
   let tickHtml = "";
@@ -557,7 +714,11 @@ function buildRow(m) {
   }
 
   let content = "";
-  if (m.type === "file") {
+  const quoted = m.reply ? `<div class="reply-quote" onclick="jumpMsg('${esc(m.reply.id)}')"><div>${esc(m.reply.from || "")}</div><span>${esc(msgLabel(m.reply)).slice(0, 120)}</span></div>` : "";
+  const fwd = m.forwarded ? `<div class="fwd">Forwarded${m.forwarded_from ? ` from ${esc(m.forwarded_from)}` : ""}</div>` : "";
+  if (m.deleted) {
+    content = '<div class="bub muted">Message deleted</div>';
+  } else if (m.type === "file") {
     const dlUrl = `${SELF}?dl=${encodeURIComponent(m.filename || "")}`;
     const isImg = (m.mime || "").startsWith("image/");
     if (m.once) {
@@ -568,6 +729,8 @@ function buildRow(m) {
       } else {
         content = `<div class="once-bub"><span class="once-ico">${isImg ? "📷" : "🎬"}</span><div><div class="once-label">Hidden Media Sent</div><div class="once-sub">${m.viewed ? "Removed after opening" : "Waiting for receiver"}</div></div></div>`;
       }
+    } else if (m.voice || (m.mime || "").startsWith("audio/")) {
+      content = `<div class="voice-bub"><span>Voice note</span><audio controls src="${dlUrl}&inline=1"></audio></div>`;
     } else if (isImg) {
       content = `<img class="imgp" src="${dlUrl}&inline=1" alt="${esc(m.origname || "")}" loading="lazy" onclick="openLb('${dlUrl}&inline=1','image')">`;
     } else {
@@ -578,6 +741,7 @@ function buildRow(m) {
   }
 
   row.innerHTML = `<button class="rbtn" onclick="toggleEp(event,this.closest('.mrow'))">😊</button><div class="epick"><div class="epg">${EMOJIS.map(e => `<button class="ep" onclick="sendReact('${esc(m.id)}','${esc(e)}')">${e}</button>`).join("")}</div></div>${content}<div class="mmeta"><span class="mtime">${fmtTime(m.time)}</span>${tickHtml}</div>${buildRHtml(m)}<div class="ctxm"></div>`;
+  if (fwd || quoted) row.innerHTML = row.innerHTML.replace(content, `${fwd}${quoted}${content}`);
   row.addEventListener("contextmenu", e => {
     e.preventDefault();
     showCtx(e, row, m);
@@ -619,11 +783,16 @@ async function viewOnce(mid, bubEl) {
 function showCtx(e, row, m) {
   closeAllPop();
   const menu = row.querySelector(".ctxm");
+  const canCopy = !m.deleted && (m.text || m.origname);
   menu.innerHTML = `
-    <div class="ctxi" onclick="toggleEp(null,this.closest('.mrow'))">React</div>
+    ${m.deleted ? "" : `<div class="ctxi" onclick="setReply(${jsq(m.id)},${jsq(m.from)},${jsq(msgLabel(m))})">Reply</div>`}
+    ${canCopy ? `<div class="ctxi" onclick="copyMsg(${jsq(msgLabel(m))})">Copy</div>` : ""}
+    ${m.deleted ? "" : `<div class="ctxi" onclick="forwardMsg(${jsq(m.id)})">Forward</div>`}
+    ${m.deleted ? "" : `<div class="ctxi" onclick="deleteMsg(${jsq(m.id)})">Delete</div>`}
     <div class="ctxsep"></div>
-    <div class="ctxi" onclick="pinMsg('${esc(m.id)}','me')">Pin for me</div>
-    ${chatWith !== "__saved__" ? `<div class="ctxi" onclick="pinMsg('${esc(m.id)}','both')">Pin for everyone</div>` : ""}
+    ${m.deleted ? "" : `<div class="ctxi" onclick="toggleEp(null,this.closest('.mrow'))">React</div>`}
+    <div class="ctxi" onclick="pinMsg(${jsq(m.id)},'me')">Pin for me</div>
+    ${chatWith !== "__saved__" ? `<div class="ctxi" onclick="pinMsg(${jsq(m.id)},'both')">Pin for everyone</div>` : ""}
   `;
   menu.classList.add("on");
   setTimeout(() => {
@@ -633,6 +802,71 @@ function showCtx(e, row, m) {
       menu.style.left = "-160px";
     }
   }, 0);
+}
+
+function setReply(id, from, text) {
+  closeAllPop();
+  replyTo = { id, from, text };
+  $("reply-who").textContent = from === ME.username ? "yourself" : from;
+  $("reply-txt").textContent = text || "Message";
+  $("replybar").classList.add("on");
+  $("msginput").focus();
+}
+
+function clearReply() {
+  replyTo = null;
+  const rb = $("replybar");
+  if (rb) rb.classList.remove("on");
+}
+
+function jumpMsg(id) {
+  const row = document.querySelector(`.mrow[data-mid="${CSS.escape(id)}"]`);
+  if (!row) return;
+  row.scrollIntoView({ block: "center", behavior: "smooth" });
+  row.classList.add("pulse");
+  setTimeout(() => row.classList.remove("pulse"), 900);
+}
+
+async function copyMsg(text) {
+  closeAllPop();
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (_) {}
+}
+
+async function deleteMsg(mid) {
+  if (!chatWith) return;
+  closeAllPop();
+  const fd = new FormData();
+  fd.append("action", "delete_message");
+  fd.append("to", chatWith);
+  fd.append("mid", mid);
+  await fetch(SELF, { method: "POST", body: fd, headers: { "X-Requested-With": "XMLHttpRequest" } }).catch(() => {});
+  const row = document.querySelector(`.mrow[data-mid="${CSS.escape(mid)}"]`);
+  if (row) row.remove();
+  chatLastT = 0;
+  chatFirstT = 0;
+  chatFirstId = "";
+  chatHasMore = false;
+  chatMessages = new Map();
+  lastDay = "";
+  $("msgs").innerHTML = "";
+  fetchMessages(true);
+  loadContacts();
+}
+
+async function forwardMsg(mid) {
+  if (!chatWith) return;
+  closeAllPop();
+  const to = prompt("Forward to username, or __saved__ for Saved Messages:");
+  if (!to) return;
+  const fd = new FormData();
+  fd.append("action", "forward");
+  fd.append("from_chat", chatWith);
+  fd.append("to", to.trim().toLowerCase());
+  fd.append("mid", mid);
+  const d = await apiJson(SELF, { method: "POST", body: fd }).catch(() => null);
+  if (d?.ok) loadContacts();
 }
 
 function closeAllPop() {
@@ -741,6 +975,7 @@ async function sendAll() {
   if (!chatWith || isSending) return;
   const ta = $("msginput");
   const text = ta.value.trim();
+  const activeReply = replyTo;
   const hasText = text !== "";
   const hasFiles = fileQueue.length > 0;
   if (!hasText && !hasFiles) return;
@@ -752,6 +987,7 @@ async function sendAll() {
   fileQueue = [];
   renderFQ();
   ta.value = "";
+  syncComposerDir();
   ta.style.height = "auto";
   const newMsgs = [];
 
@@ -761,6 +997,7 @@ async function sendAll() {
       fd.append("action", "send");
       fd.append("to", chatWith);
       fd.append("text", text);
+      if (activeReply) fd.append("reply_to", activeReply.id);
       const d = await apiJson(SELF, { method: "POST", body: fd });
       if (d.ok && d.message) newMsgs.push(d.message);
     }
@@ -785,6 +1022,7 @@ async function sendAll() {
       });
       loadContacts();
     }
+    clearReply();
     setConn(true);
   } catch (_) {
     setConn(false);
@@ -831,6 +1069,45 @@ function renderFQ() {
 function addFiles(files) {
   Array.from(files).forEach(f => fileQueue.push({ file: f, id: uid() }));
   renderFQ();
+}
+
+async function toggleVoiceRec() {
+  if (!chatWith) return;
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    voiceChunks = [];
+    mediaRecorder = new MediaRecorder(stream);
+    voiceStartedAt = Date.now();
+    $("voicebtn").classList.add("rec");
+    mediaRecorder.ondataavailable = e => { if (e.data.size) voiceChunks.push(e.data); };
+    mediaRecorder.onstop = async () => {
+      stream.getTracks().forEach(t => t.stop());
+      $("voicebtn").classList.remove("rec");
+      const blob = new Blob(voiceChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      if (blob.size < 800 || Date.now() - voiceStartedAt < 500) return;
+      const fd = new FormData();
+      fd.append("action", "file_upload");
+      fd.append("to", chatWith);
+      fd.append("voice", "1");
+      fd.append("files[]", blob, `voice-${Date.now()}.webm`);
+      showProg("Sending voice note");
+      const d = await xhrUp(SELF, fd, p => setProg(p)).catch(() => null);
+      doneProg();
+      if (d?.ok && d.messages) {
+        appendMsgs(d.messages);
+        scrollBot($("msgs"));
+        d.messages.forEach(m => { chatLastT = Math.max(chatLastT, m.time); });
+        loadContacts();
+      }
+    };
+    mediaRecorder.start();
+  } catch (_) {
+    $("voicebtn").classList.remove("rec");
+  }
 }
 
 function showProg(label) {
@@ -920,6 +1197,96 @@ function startPolling() {
   tick();
 }
 
+async function sendSignal(to, type, payload = {}) {
+  const fd = new FormData();
+  fd.append("action", "talk_signal");
+  fd.append("to", to);
+  fd.append("type", type);
+  fd.append("payload", JSON.stringify(payload));
+  return apiJson(SELF, { method: "POST", body: fd }).catch(() => null);
+}
+
+async function initPeer(peer) {
+  talk.peer = peer;
+  talk.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  talk.pc = new RTCPeerConnection({ iceServers: [{ urls: "stun:stun.l.google.com:19302" }] });
+  talk.stream.getTracks().forEach(track => talk.pc.addTrack(track, talk.stream));
+  talk.pc.onicecandidate = e => { if (e.candidate) sendSignal(peer, "candidate", e.candidate); };
+  talk.pc.ontrack = e => { $("remote-audio").srcObject = e.streams[0]; };
+  talk.pc.onconnectionstatechange = () => {
+    $("talk-status").textContent = talk.pc?.connectionState === "connected" ? "Connected" : "Connecting...";
+    if (["closed", "failed", "disconnected"].includes(talk.pc?.connectionState)) endTalk(false);
+  };
+}
+
+async function startTalk() {
+  if (!chatWith || chatWith === "__saved__") return;
+  try {
+    $("talk-title").textContent = `Voice Talk with ${$("ch-name").textContent}`;
+    $("talk-status").textContent = "Calling...";
+    $("talk-accept").style.display = "none";
+    openModal("talkmod");
+    await initPeer(chatWith);
+    const offer = await talk.pc.createOffer();
+    await talk.pc.setLocalDescription(offer);
+    await sendSignal(chatWith, "offer", offer);
+  } catch (_) {
+    endTalk(false);
+  }
+}
+
+async function acceptTalk() {
+  if (!talk.incoming) return;
+  const offer = talk.incoming;
+  $("talk-accept").style.display = "none";
+  $("talk-status").textContent = "Connecting...";
+  try {
+    await initPeer(offer.from);
+    await talk.pc.setRemoteDescription(new RTCSessionDescription(offer.payload));
+    const answer = await talk.pc.createAnswer();
+    await talk.pc.setLocalDescription(answer);
+    await sendSignal(offer.from, "answer", answer);
+    talk.incoming = null;
+  } catch (_) {
+    endTalk(false);
+  }
+}
+
+function endTalk(notify = true) {
+  if (notify && talk.peer) sendSignal(talk.peer, "end", {});
+  talk.pc?.close();
+  talk.stream?.getTracks().forEach(t => t.stop());
+  $("remote-audio").srcObject = null;
+  closeModal("talkmod");
+  talk = { pc: null, stream: null, peer: null, incoming: null, since: talk.since || 0, timer: talk.timer };
+}
+
+async function pollTalkSignals() {
+  if (!ME) return;
+  const d = await apiJson(`${SELF}?action=talk_signals&since=${talk.since}`).catch(() => null);
+  if (!d?.ok) return;
+  if (d.server_time) talk.since = Math.max(talk.since, d.server_time - 120);
+  for (const sig of d.signals) {
+    if (seenSignals.has(sig.id)) continue;
+    seenSignals.add(sig.id);
+    talk.since = Math.max(talk.since, sig.time || 0);
+    if (sig.type === "offer" && !talk.pc) {
+      talk.incoming = sig;
+      talk.peer = sig.from;
+      $("talk-title").textContent = `Voice Talk from ${sig.from}`;
+      $("talk-status").textContent = "Incoming voice talk";
+      $("talk-accept").style.display = "block";
+      openModal("talkmod");
+    } else if (sig.type === "answer" && talk.pc) {
+      await talk.pc.setRemoteDescription(new RTCSessionDescription(sig.payload)).catch(() => {});
+    } else if (sig.type === "candidate" && talk.pc) {
+      await talk.pc.addIceCandidate(new RTCIceCandidate(sig.payload)).catch(() => {});
+    } else if (sig.type === "end") {
+      endTalk(false);
+    }
+  }
+}
+
 document.querySelectorAll(".moverlay").forEach(el => el.addEventListener("click", e => {
   if (e.target === el) el.classList.remove("on");
 }));
@@ -981,15 +1348,21 @@ $("lb").addEventListener("click", e => {
 
 const ta = $("msginput");
 ta.addEventListener("input", () => {
+  syncComposerDir();
   ta.style.height = "auto";
   ta.style.height = `${Math.min(ta.scrollHeight, 108)}px`;
 });
+ta.addEventListener("blur", syncComposerDir);
 ta.addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     sendAll();
   }
 });
+$("msgs").addEventListener("scroll", () => {
+  if ($("msgs").scrollTop < 80) loadOlderMessages();
+});
+syncComposerDir();
 
 loadSets();
 if (ME) {
@@ -999,4 +1372,5 @@ if (ME) {
   loadContacts();
   startPolling();
   startPing();
+  if (!talk.timer) talk.timer = setInterval(pollTalkSignals, 1500);
 }

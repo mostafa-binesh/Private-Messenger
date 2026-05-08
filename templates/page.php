@@ -89,6 +89,9 @@
       <button class="ibtn" id="pins-btn" style="display:none" title="Pinned messages" onclick="viewPins()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
       </button>
+      <button class="ibtn" id="call-btn" style="display:none" title="Start voice talk" onclick="startTalk()">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.8 19.8 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.9.32 1.77.58 2.61a2 2 0 0 1-.45 2.11L8 9.67a16 16 0 0 0 6.33 6.33l1.23-1.23a2 2 0 0 1 2.11-.45c.84.26 1.72.46 2.61.58A2 2 0 0 1 22 16.92z"/></svg>
+      </button>
     </div>
 
     <!-- Pin bar -->
@@ -114,6 +117,10 @@
         <div class="uph"><span id="uplabel">Uploading…</span><span id="uppct">0%</span></div>
         <div class="upt"><div class="upbar" id="upbar"></div></div>
       </div>
+      <div id="replybar">
+        <div><div class="reply-k">Replying to <span id="reply-who"></span></div><div class="reply-t" id="reply-txt"></div></div>
+        <button class="pb-close" onclick="clearReply()">×</button>
+      </div>
       <div id="dropov">
         <div class="dropinn">
           <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
@@ -125,10 +132,30 @@
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
           <input type="file" id="fileinp" multiple style="display:none">
         </label>
+        <button class="attbtn" id="voicebtn" title="Record voice note" onclick="toggleVoiceRec()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+        </button>
         <textarea id="msginput" rows="1" placeholder="Message…" autocomplete="off"></textarea>
         <button class="sndbtn" id="sndbtn" onclick="sendAll()">
           <svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
         </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- TALK MODAL -->
+<div class="moverlay" id="talkmod">
+  <div class="modal talk-card">
+    <div class="mh"><span class="mh-title" id="talk-title">Voice Talk</span>
+      <button class="ibtn" onclick="endTalk(true)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div class="mb">
+      <div class="talk-status" id="talk-status">Connecting...</div>
+      <audio id="remote-audio" autoplay playsinline></audio>
+      <div class="talk-actions">
+        <button class="mbtn sec" id="talk-accept" onclick="acceptTalk()" style="display:none">Accept</button>
+        <button class="mbtn danger" onclick="endTalk(true)">End</button>
       </div>
     </div>
   </div>
@@ -201,6 +228,7 @@
 </div>
 <!-- Toast -->
 <div id="toast">Connection lost, retrying...</div>
+<audio id="bib-sound" src="assets/bib.wav" preload="auto"></audio>
 
 <script>
 window.LD_BOOT = <?= json_encode([
